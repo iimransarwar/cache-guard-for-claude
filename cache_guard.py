@@ -54,7 +54,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-VERSION = "2.6.1"
+VERSION = "2.6.2"
 HOME = Path.home()
 CLAUDE_DIR = HOME / ".claude"
 GUARD_DIR = CLAUDE_DIR / "cache-guard"
@@ -82,7 +82,7 @@ DEFAULT_CONFIG = {
     "keepwarm_lead_minutes": 5,  # on a 1h cache, ping this long before it expires (a 5m cache: 1 minute)
     "keepwarm_max_hours": 12,    # stop keeping a session warm after this long away
     "keepwarm_limit_pct": 95,    # a usage limit this used: only ping if it resets before the cache expires
-    "keepwarm_max_tokens": 700000,  # larger histories are left to Claude Code's idle compaction
+    "keepwarm_max_tokens": 900000,  # larger histories are left to Claude Code's idle compaction
     "context_meter_tokens": 200000,  # show the history size and its per-turn re-read cost from this size
     "context_warn_tokens": 400000,   # ...in yellow, with a /clear or /compact tip, from this size
     "subagent_warn_usd": 5,      # tell you when one subagent run costs at least this at list price (0 = off)
@@ -884,7 +884,7 @@ def handoff_on(cfg):
 def handoff_worth_it(st, cfg):
     """On, and the history is small enough not to be left to Claude Code's idle compaction (keepwarm_max_tokens)."""
     try:
-        return handoff_on(cfg) and int(st.get("recache_tokens_if_cold") or 0) <= int(cfg.get("keepwarm_max_tokens", 700000))
+        return handoff_on(cfg) and int(st.get("recache_tokens_if_cold") or 0) <= int(cfg.get("keepwarm_max_tokens", 900000))
     except Exception:
         return handoff_on(cfg)
 
@@ -1100,7 +1100,7 @@ def keepwarm_worth_it(st, cfg, ttl):
     if ttl == "5m" and on_subscription(st):
         return False
     try:
-        return int(st.get("recache_tokens_if_cold") or 0) <= int(cfg.get("keepwarm_max_tokens", 700000))
+        return int(st.get("recache_tokens_if_cold") or 0) <= int(cfg.get("keepwarm_max_tokens", 900000))
     except Exception:
         return True
 
@@ -2817,6 +2817,8 @@ def cmd_install(flags):
         cfg["notify"] = False
     cfg["keepwarm"] = keepwarm
     cfg["handoff"] = handoff
+    if cfg.get("keepwarm_max_tokens") == 700000:  # the old default: move it to the new one
+        cfg.pop("keepwarm_max_tokens")
     CONFIG_PATH.write_text(json.dumps({**{k: v for k, v in DEFAULT_CONFIG.items()}, **cfg}, indent=2) + "\n")
 
     py = "python3" if os.name != "nt" else "python"

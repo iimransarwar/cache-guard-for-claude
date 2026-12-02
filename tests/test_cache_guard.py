@@ -549,12 +549,12 @@ kw_state("kw31", ttl="5m", limits=[{"used": 10.0, "reset": time.time() + 7200, "
 rc, out, err = kw_wait(kw_start("kw31"))
 check("keepwarm: a gateway spend limit alone isn't a subscription, so a 5m cache is still kept warm", rc == 2,
       f"{rc} {err}")
-kw_state("kw32", recache_tokens_if_cold=800000)
+kw_state("kw32", recache_tokens_if_cold=1000000)
 t0 = time.time()
 rc, out, err = kw_wait(kw_start("kw32"))
 check("keepwarm: a history too big to keep warm is dropped at once, not after the wait", rc == 0
       and time.time() - t0 < 1.5, f"{rc} {time.time() - t0:.2f}s {err}")
-kw_state("kw26", recache_tokens_if_cold=800000)
+kw_state("kw26", recache_tokens_if_cold=1000000)
 rc, out, err = kw_wait(kw_start("kw26"))
 check("keepwarm: very large histories are left to idle compaction", rc == 0 and not err.strip(), f"{rc} {err}")
 sl("lim-1", prompt_cache=pc(), rate_limits={"five_hour": {"used_percentage": 42, "resets_at": NOW + 3600}})
@@ -1651,12 +1651,20 @@ check("install: config gets the new defaults", json.loads(cfg_path.read_text()).
 check("install: user hooks preserved", h["Stop"][0]["hooks"][0]["command"] == "echo done" and any("inject.sh" in json.dumps(g) for g in h["PostToolUse"]), json.dumps(h))
 check("install: style copied", (HOME / ".claude" / "output-styles" / "lean.md").exists())
 check("install: backup written", any(p.name.startswith("settings.json.bak-") for p in settings.parent.iterdir()))
+check("install: keep-warm size cap defaults to 900k", json.loads(cfg_path.read_text()).get("keepwarm_max_tokens") == 900000, cfg_path.read_text())
 c = json.loads(cfg_path.read_text())
 c["cold_prompt"] = "block"
+c["keepwarm_max_tokens"] = 700000  # the old default, written by an earlier install
 cfg_path.write_text(json.dumps(c))
 rc, out, err = run(["install"])
 check("install: re-run keeps trimmer, no duplicates", sum("hook-trim" in json.dumps(g) for g in json.loads(settings.read_text())["hooks"]["PostToolUse"]) == 1)
 check("install: re-run keeps a cold_prompt you set", json.loads(cfg_path.read_text()).get("cold_prompt") == "block", cfg_path.read_text())
+check("install: re-run moves the old 700k keep-warm cap to 900k", json.loads(cfg_path.read_text()).get("keepwarm_max_tokens") == 900000, cfg_path.read_text())
+c = json.loads(cfg_path.read_text())
+c["keepwarm_max_tokens"] = 500000
+cfg_path.write_text(json.dumps(c))
+run(["install"])
+check("install: re-run keeps a keep-warm cap you set", json.loads(cfg_path.read_text()).get("keepwarm_max_tokens") == 500000, cfg_path.read_text())
 rc, out, err = run(["install", "--no-trim", "--lean"])
 s = json.loads(settings.read_text())
 check("install: --no-trim removes only ours, --lean sets style", "hook-trim" not in json.dumps(s["hooks"].get("PostToolUse", []))
