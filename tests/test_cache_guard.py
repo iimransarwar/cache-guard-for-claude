@@ -27,7 +27,8 @@ ENV = {**{k: v for k, v in os.environ.items() if not k.startswith(("BASH_MAX", "
                                                                     "HTTPS_PROXY", "https_proxy", "ANTHROPIC_BASE_URL",
                                                                     "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_",
                                                                     "CLAUDE_CONFIG_DIR", "NO_COLOR", "COLORFGBG", "CACHE_GUARD_THEME",
-                                                                    "CLAUDE_CODE_SUBAGENT_MODEL"))},
+                                                                    "CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_IDLE_COMPACT",
+                                                                    "DISABLE_AUTO_COMPACT", "DISABLE_COMPACT"))},
        "HOME": str(HOME),
        "CACHE_GUARD_NO_SPAWN": "1"}  # status lines never start a background scan, except where a test turns it back on
 SPAWN_ENV = {k: v for k, v in ENV.items() if k != "CACHE_GUARD_NO_SPAWN"}
@@ -346,7 +347,7 @@ KW_STATE = HOME / ".claude" / "cache-guard" / "state"
 
 def kw_state(sid, **kw):
     """Session state as the status line leaves it; keep-warm's own fields go in its own file."""
-    st = {"ttl": "1h", "model_id": "claude-opus-5-5", "recache_tokens_if_cold": 337000, "updated": time.time(),
+    st = {"ttl": "1h", "model_id": "claude-opus-5-5", "recache_tokens_if_cold": 180000, "updated": time.time(),
           "caching_observed": True}
     own = {k: v for k, v in kw.items() if k.startswith(("keepwarm_", "handoff_")) or k == "last_prompt_at"}
     st.update({k: v for k, v in kw.items() if k not in own})
@@ -360,11 +361,11 @@ def kw_get(sid):
     return json.loads(f.read_text()) if f.exists() else {}
 
 
-def kw_start(sid, pre=""):
+def kw_start(sid, pre="", env=None, cwd=None):
     p_ = subprocess.Popen([sys.executable, "-B", "-c", PATCH, str(ROOT), KW_CONSTS, pre, "hook-keepwarm"],
-                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=ENV,
-                          cwd=WORK)
-    p_.stdin.write(json.dumps({"session_id": sid, "hook_event_name": "Stop"}))
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                          env={**ENV, **(env or {})}, cwd=WORK)
+    p_.stdin.write(json.dumps({"session_id": sid, "hook_event_name": "Stop", **({"cwd": str(cwd)} if cwd else {})}))
     p_.stdin.close()
     return p_
 
@@ -557,6 +558,79 @@ check("keepwarm: a history too big to keep warm is dropped at once, not after th
 kw_state("kw26", recache_tokens_if_cold=1000000)
 rc, out, err = kw_wait(kw_start("kw26"))
 check("keepwarm: very large histories are left to idle compaction", rc == 0 and not err.strip(), f"{rc} {err}")
+kw_state("kw40", recache_tokens_if_cold=250000)
+rc, out, err = kw_wait(kw_start("kw40"))
+check("keepwarm: from 200k, where Claude Code's idle compaction takes over, a 1h session is left to it", rc == 0
+      and not err.strip(), f"{rc} {err}")
+USER_SETTINGS = HOME / ".claude" / "settings.json"
+had_settings = USER_SETTINGS.read_text() if USER_SETTINGS.exists() else None
+USER_SETTINGS.write_text(json.dumps({"idleCompaction": False}))
+kw_state("kw41", recache_tokens_if_cold=250000)
+rc, out, err = kw_wait(kw_start("kw41"))
+check("keepwarm: with idleCompaction false there is nothing to leave it to, so it is kept warm", rc == 2, f"{rc} {err}")
+USER_SETTINGS.write_text(json.dumps({"env": {"CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS": "400000"}}))
+kw_state("kw42", recache_tokens_if_cold=250000)
+rc, out, err = kw_wait(kw_start("kw42"))
+check("keepwarm: a higher idle-compaction threshold in the settings env block is followed", rc == 2, f"{rc} {err}")
+USER_SETTINGS.write_text(json.dumps({"autoCompactEnabled": False}))
+kw_state("kw43", recache_tokens_if_cold=250000)
+rc, out, err = kw_wait(kw_start("kw43"))
+check("keepwarm: auto-compaction off turns idle compaction off too", rc == 2, f"{rc} {err}")
+if had_settings is None:
+    USER_SETTINGS.unlink()
+else:
+    USER_SETTINGS.write_text(had_settings)
+kw_state("kw44", recache_tokens_if_cold=250000)
+rc, out, err = kw_wait(kw_start("kw44", env={"CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS": "400000"}))
+check("keepwarm: CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS raises the size it is kept warm up to", rc == 2, f"{rc} {err}")
+kw_state("kw45")
+rc, out, err = kw_wait(kw_start("kw45", env={"CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS": "150000"}))
+check("keepwarm: ...and lowers it", rc == 0 and not err.strip(), f"{rc} {err}")
+kw_state("kw46", recache_tokens_if_cold=120000)
+rc1, _, err1 = kw_wait(kw_start("kw46", env={"CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS": "50000"}))
+kw_state("kw47", recache_tokens_if_cold=90000)
+rc2, _, err2 = kw_wait(kw_start("kw47", env={"CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS": "50000"}))
+check("keepwarm: a threshold under 100k counts as 100k, as Claude Code raises it", rc1 == 0 and rc2 == 2,
+      f"{rc1} {rc2} {err1} {err2}")
+kw_state("kw48", recache_tokens_if_cold=250000)
+rc, out, err = kw_wait(kw_start("kw48", env={"CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS": "lots"}))
+check("keepwarm: a threshold it can't read falls back to keepwarm_max_tokens", rc == 0 and not err.strip(), f"{rc} {err}")
+kw_state("kw49", recache_tokens_if_cold=250000)
+rc, out, err = kw_wait(kw_start("kw49", env={"DISABLE_AUTO_COMPACT": "1"}))
+check("keepwarm: DISABLE_AUTO_COMPACT turns idle compaction off, so it is kept warm", rc == 2, f"{rc} {err}")
+PROJ = WORK / "kw-proj"
+(PROJ / ".claude").mkdir(parents=True, exist_ok=True)
+(PROJ / ".claude" / "settings.local.json").write_text(json.dumps({"idleCompaction": False}))
+kw_state("kw50", recache_tokens_if_cold=250000)
+rc, out, err = kw_wait(kw_start("kw50", cwd=PROJ))
+check("keepwarm: idleCompaction false in the project's own settings counts too", rc == 2, f"{rc} {err}")
+kw_state("kw51", ttl="5m", recache_tokens_if_cold=250000)
+rc, out, err = kw_wait(kw_start("kw51"))
+check("keepwarm: idle compaction doesn't run on a 5-minute cache, so the size ceiling doesn't apply there", rc == 2,
+      f"{rc} {err}")
+t = time.time()
+SUB = [{"used": 10.0, "reset": t + 7200, "scope": "All models"}]
+kw_state("kw52", limits=SUB, keepwarm_pings=2, keepwarm_fired_at=t - 5, last_prompt_at=t - 3600, keepwarm_since=t - 3600)
+rc, out, err = kw_wait(kw_start("kw52"))
+check("keepwarm: on a subscription the third ping of an absence still goes out", rc == 2
+      and kw_get("kw52").get("keepwarm_pings") == 3, f"{rc} {err} {kw_get('kw52')}")
+kw_state("kw53", limits=SUB, keepwarm_pings=3, keepwarm_fired_at=t - 5, last_prompt_at=t - 3600, keepwarm_since=t - 3600)
+rc, out, err = kw_wait(kw_start("kw53"))
+check("keepwarm: ...and the fourth doesn't: three automated turns per absence on a subscription", rc == 0
+      and not err.strip() and kw_get("kw53").get("keepwarm_pings") == 3, f"{rc} {err} {kw_get('kw53')}")
+kw_state("kw54", limits=[{"used": 10.0, "reset": t + 7200, "scope": "Spend limit"}], keepwarm_pings=3,
+         keepwarm_fired_at=t - 5, last_prompt_at=t - 3600, keepwarm_since=t - 3600)
+rc, out, err = kw_wait(kw_start("kw54"))
+check("keepwarm: a gateway spend limit isn't a subscription, so only the cost cap applies", rc == 2, f"{rc} {err}")
+kw_state("kw55", limits=SUB, keepwarm_pings=3, keepwarm_fired_at=t - 300, last_prompt_at=t - 10, keepwarm_since=t - 7200,
+         keepwarm_ping_log=[t - 9000, t - 6000, t - 300])
+rc, out, err = kw_wait(kw_start("kw55"))
+check("keepwarm: coming back starts a new absence with three pings of its own", rc == 2
+      and kw_get("kw55").get("keepwarm_pings") == 1, f"{rc} {err} {kw_get('kw55')}")
+kw_state("kw56", keepwarm_fired_at=t - 600, last_prompt_at=t - 3600)
+run(["hook-prompt"], {"session_id": "kw56", "prompt": "cache-guard keep-warm ping (automatic)", "source": "user"})
+check("keepwarm: a ping reported as typed by you still never counts as you coming back",
+      kw_get("kw56").get("last_prompt_at") == t - 3600 and kw_get("kw56").get("turn_at"), json.dumps(kw_get("kw56")))
 sl("lim-1", prompt_cache=pc(), rate_limits={"five_hour": {"used_percentage": 42, "resets_at": NOW + 3600}})
 lim = json.loads((KW_STATE / "lim-1.json").read_text()).get("limits")
 check("keepwarm: the status line saves each limit's use, reset time and scope", isinstance(lim, list) and len(lim) == 1
@@ -1651,7 +1725,7 @@ check("install: config gets the new defaults", json.loads(cfg_path.read_text()).
 check("install: user hooks preserved", h["Stop"][0]["hooks"][0]["command"] == "echo done" and any("inject.sh" in json.dumps(g) for g in h["PostToolUse"]), json.dumps(h))
 check("install: style copied", (HOME / ".claude" / "output-styles" / "lean.md").exists())
 check("install: backup written", any(p.name.startswith("settings.json.bak-") for p in settings.parent.iterdir()))
-check("install: keep-warm size cap defaults to 900k", json.loads(cfg_path.read_text()).get("keepwarm_max_tokens") == 900000, cfg_path.read_text())
+check("install: keep-warm size cap defaults to 200k", json.loads(cfg_path.read_text()).get("keepwarm_max_tokens") == 200000, cfg_path.read_text())
 c = json.loads(cfg_path.read_text())
 c["cold_prompt"] = "block"
 c["keepwarm_max_tokens"] = 700000  # the old default, written by an earlier install
@@ -1659,7 +1733,7 @@ cfg_path.write_text(json.dumps(c))
 rc, out, err = run(["install"])
 check("install: re-run keeps trimmer, no duplicates", sum("hook-trim" in json.dumps(g) for g in json.loads(settings.read_text())["hooks"]["PostToolUse"]) == 1)
 check("install: re-run keeps a cold_prompt you set", json.loads(cfg_path.read_text()).get("cold_prompt") == "block", cfg_path.read_text())
-check("install: re-run moves the old 700k keep-warm cap to 900k", json.loads(cfg_path.read_text()).get("keepwarm_max_tokens") == 900000, cfg_path.read_text())
+check("install: re-run moves the old 700k keep-warm cap to 200k", json.loads(cfg_path.read_text()).get("keepwarm_max_tokens") == 200000, cfg_path.read_text())
 c = json.loads(cfg_path.read_text())
 c["keepwarm_max_tokens"] = 500000
 cfg_path.write_text(json.dumps(c))
@@ -1686,6 +1760,16 @@ rc, out, err = run(["install"])
 s = json.loads(settings.read_text())
 check("install: re-run keeps keep-warm", sum("hook-keepwarm" in json.dumps(g) for g in s["hooks"].get("Stop", [])) == 1
       and json.loads(cfg_path.read_text()).get("keepwarm") is True, json.dumps(s["hooks"]))
+c_ = json.loads(cfg_path.read_text())
+cfg_path.write_text(json.dumps(dict(c_, keepwarm_max_tokens=900000)))
+rc, out, err = run(["install"])
+check("install: a config still on the 900k keep-warm ceiling of v2.6.2 moves to 200k and says so",
+      json.loads(cfg_path.read_text()).get("keepwarm_max_tokens") == 200000 and "keepwarm_max_tokens" in out, out)
+cfg_path.write_text(json.dumps(dict(c_, keepwarm_max_tokens=150000)))
+rc, out, err = run(["install"])
+check("install: a ceiling you set yourself is kept", json.loads(cfg_path.read_text()).get("keepwarm_max_tokens") == 150000
+      and "keepwarm_max_tokens" not in out, out)
+cfg_path.write_text(json.dumps(c_))
 rc, out, err = run(["install", "--no-keepwarm"])
 s = json.loads(settings.read_text())
 check("install: --no-keepwarm removes it and keeps your own Stop hooks", "hook-keepwarm" not in json.dumps(s["hooks"])

@@ -54,7 +54,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-VERSION = "2.6.2"
+VERSION = "2.7.0"
 HOME = Path.home()
 CLAUDE_DIR = HOME / ".claude"
 GUARD_DIR = CLAUDE_DIR / "cache-guard"
@@ -82,7 +82,7 @@ DEFAULT_CONFIG = {
     "keepwarm_lead_minutes": 5,  # on a 1h cache, ping this long before it expires (a 5m cache: 1 minute)
     "keepwarm_max_hours": 12,    # stop keeping a session warm after this long away
     "keepwarm_limit_pct": 95,    # a usage limit this used: only ping if it resets before the cache expires
-    "keepwarm_max_tokens": 900000,  # larger histories are left to Claude Code's idle compaction
+    "keepwarm_max_tokens": 200000,  # histories from this size are left to Claude Code's idle compaction
     "context_meter_tokens": 200000,  # show the history size and its per-turn re-read cost from this size
     "context_warn_tokens": 400000,   # ...in yellow, with a /clear or /compact tip, from this size
     "subagent_warn_usd": 5,      # tell you when one subagent run costs at least this at list price (0 = off)
@@ -858,6 +858,7 @@ KEEPWARM_DEFAULT_ALLOWANCE = {"1h": 20, "5m": 12}  # models without a price: as 
 KEEPWARM_MARK = "cache-guard keep-warm ping"
 KEEPWARM_RESET_MARGIN = 30.0  # ping this long after a usage limit resets
 KEEPWARM_EXPIRY_GAP = 30.0    # ...but never closer than this to the cache's expiry
+KEEPWARM_SUBSCRIPTION_PINGS = 3  # wakes per away stretch on a subscription, handoff included
 MODEL_FAMILIES = ("fable", "opus", "sonnet", "haiku")
 KEEPWARM_MSG = (KEEPWARM_MARK + " (automatic: the user is away and this only keeps the prompt cache warm). "
                 "Reply with only: ok. Do not use tools and do not continue any task.")
@@ -881,12 +882,55 @@ def handoff_on(cfg):
     return v is True or str(v).strip().lower() in ("true", "1", "on", "yes")
 
 
-def handoff_worth_it(st, cfg):
-    """On, and the history is small enough not to be left to Claude Code's idle compaction (keepwarm_max_tokens)."""
+IDLE_COMPACT_MIN = 100_000        # Claude Code raises a lower CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS to this
+OLD_KEEPWARM_MAX_TOKENS = (700000, 900000)  # defaults before v2.7.0; install moves a config still on one to the new one
+ENV_OFF = (None, "", "0", "false")
+
+
+def keepwarm_ceiling(cfg, ttl, cwd=None):
+    """Histories of this size or more are left to Claude Code's idle compaction, which summarises them about an hour
+    after the last request; a ping would only put that off. The size is CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS when set,
+    else keepwarm_max_tokens. None where idle compaction doesn't run, so there is nothing to leave them to: off the
+    1-hour cache, or turned off (idleCompaction or autoCompactEnabled false, DISABLE_AUTO_COMPACT, DISABLE_COMPACT).
+    Settings are read as Claude Code layers them: user, then project, then local, then the environment."""
+    if ttl != "1h":
+        return None
+    env, flags = {}, {}
+    files = [SETTINGS] + ([Path(cwd) / ".claude" / n for n in ("settings.json", "settings.local.json")] if cwd else [])
+    for f in files:
+        s = read_json(f) if f.exists() else None
+        if not isinstance(s, dict):
+            continue
+        if isinstance(s.get("env"), dict):
+            env.update({k: str(v) for k, v in s["env"].items()})
+        flags.update({k: s[k] for k in ("idleCompaction", "autoCompactEnabled") if k in s})
+    env.update(os.environ)
+    if any(flags.get(k) is False for k in flags) or any(
+            str(env.get(k) or "").strip().lower() not in ENV_OFF for k in ("DISABLE_AUTO_COMPACT", "DISABLE_COMPACT")):
+        return None
     try:
-        return handoff_on(cfg) and int(st.get("recache_tokens_if_cold") or 0) <= int(cfg.get("keepwarm_max_tokens", 900000))
+        n = int(str(env.get("CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS") or "").strip())
+        if n > 0:
+            return max(n, IDLE_COMPACT_MIN)
+    except ValueError:
+        pass
+    try:
+        return int(cfg.get("keepwarm_max_tokens", DEFAULT_CONFIG["keepwarm_max_tokens"]))
     except Exception:
-        return handoff_on(cfg)
+        return DEFAULT_CONFIG["keepwarm_max_tokens"]
+
+
+def under_ceiling(st, cfg, ttl, cwd=None):
+    top = keepwarm_ceiling(cfg, ttl, cwd)
+    try:
+        return top is None or int(st.get("recache_tokens_if_cold") or 0) < top
+    except Exception:
+        return True
+
+
+def handoff_worth_it(st, cfg, cwd=None):
+    """On, and the history is small enough not to be left to Claude Code's idle compaction (keepwarm_ceiling)."""
+    return handoff_on(cfg) and under_ceiling(st, cfg, st.get("ttl"), cwd)
 
 
 def handoff_path(session_id):
@@ -1094,15 +1138,12 @@ def on_subscription(st):
     return any(isinstance(x, dict) and x.get("scope") != "Spend limit" for x in st.get("limits") or [])
 
 
-def keepwarm_worth_it(st, cfg, ttl):
+def keepwarm_worth_it(st, cfg, ttl, cwd=None):
     """False for a subscription on a 5m cache (usually extra-usage credits: pings every 4 min rarely pay) and for
-    histories over keepwarm_max_tokens (left to Claude Code's idle compaction, which shrinks them while warm)."""
+    histories Claude Code's idle compaction will take (keepwarm_ceiling), which shrinks them while warm."""
     if ttl == "5m" and on_subscription(st):
         return False
-    try:
-        return int(st.get("recache_tokens_if_cold") or 0) <= int(cfg.get("keepwarm_max_tokens", 900000))
-    except Exception:
-        return True
+    return under_ceiling(st, cfg, ttl, cwd)
 
 
 def keepwarm_allowance(cfg, model_id, tokens, ttl):
@@ -1172,7 +1213,8 @@ def hook_keepwarm():
         kw.update(keepwarm_pings=0, keepwarm_since=armed)  # the user was here since the last ping: a new stretch
     kw["keepwarm_armed"] = token
     save_keepwarm(sid, kw)
-    if not ((keepwarm_on(cfg) and keepwarm_worth_it(st, cfg, ttl)) or handoff_worth_it(st, cfg)):
+    cwd = data.get("cwd") or os.getcwd()
+    if not ((keepwarm_on(cfg) and keepwarm_worth_it(st, cfg, ttl, cwd)) or handoff_worth_it(st, cfg, cwd)):
         return
     ttl_secs, lead, transcript = TTL_SECONDS[ttl], keepwarm_lead(ttl, cfg), st.get("transcript_path")
     baseline = []
@@ -1235,8 +1277,8 @@ def hook_keepwarm():
     if not tokens:
         return
     c = load_config()
-    pings_ok = keepwarm_on(c) and keepwarm_worth_it(st, cfg, ttl)
-    handoff_ok = handoff_worth_it(st, c)
+    pings_ok = keepwarm_on(c) and keepwarm_worth_it(st, c, ttl, cwd)
+    handoff_ok = handoff_worth_it(st, c, cwd)
     if not (pings_ok or handoff_ok):
         return
     usd, _ = cold_cost(cfg, model, tokens, ttl)
@@ -1248,10 +1290,12 @@ def hook_keepwarm():
         max_hours = 12.0
     allowed = keepwarm_allowance(cfg, model, tokens, ttl)
     per_day = min(allowed, int(max_hours * 3600 // max(ttl_secs - lead, 60.0)) + 1)
+    # on a subscription each wake is an automated turn on the plan: a few per absence, as Claude Code caps its own
+    stretch = min(allowed, KEEPWARM_SUBSCRIPTION_PINGS) if on_subscription(st) else allowed
     kw = load_keepwarm(sid)  # fresh, so a prompt that just arrived isn't lost
     log = [x for x in kw.get("keepwarm_ping_log") or [] if isinstance(x, (int, float)) and now - x < 86400]
     pings = int(kw.get("keepwarm_pings") or 0)
-    if pings >= allowed or len(log) >= per_day:
+    if pings >= stretch or len(log) >= per_day:
         return  # more would cost more than the rebuild it saves; the 24-hour log holds even if stretches reset
     if now - float(kw.get("keepwarm_since") or armed) > max_hours * 3600:
         return
@@ -1420,7 +1464,7 @@ def hook_prompt():
         kw["turn_at"] = now
         ping_turn = KEEPWARM_MARK in str(data.get("prompt") or "") or (
             source is None and now - float(kw.get("keepwarm_fired_at") or 0) <= KEEPWARM_OWN_TURN)
-        if source == "user" or (source is None and not ping_turn):
+        if not ping_turn and source in ("user", None):  # a ping never counts as you, whoever it is said to be from
             kw["last_prompt_at"] = now
         save_keepwarm(sid, kw)
     if source not in (None, "user"):
@@ -2817,8 +2861,10 @@ def cmd_install(flags):
         cfg["notify"] = False
     cfg["keepwarm"] = keepwarm
     cfg["handoff"] = handoff
-    if cfg.get("keepwarm_max_tokens") == 700000:  # the old default: move it to the new one
-        cfg.pop("keepwarm_max_tokens")
+    if cfg.get("keepwarm_max_tokens") in OLD_KEEPWARM_MAX_TOKENS:
+        was, cfg["keepwarm_max_tokens"] = cfg["keepwarm_max_tokens"], DEFAULT_CONFIG["keepwarm_max_tokens"]
+        print(f"keepwarm_max_tokens: {was} -> {cfg['keepwarm_max_tokens']}, where Claude Code's idle "
+              "compaction takes over. To keep larger histories warm, turn idle compaction off (idleCompaction: false).")
     CONFIG_PATH.write_text(json.dumps({**{k: v for k, v in DEFAULT_CONFIG.items()}, **cfg}, indent=2) + "\n")
 
     py = "python3" if os.name != "nt" else "python"
